@@ -1,0 +1,201 @@
+name: Whale Alert
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: pip install requests beautifulsoup4
+      - name: Restore cache
+        uses: actions/cache@v4
+        with:
+          path: whale_state.json
+          key: whale-${{ github.run_id }}
+          restore-keys: whale-
+      - name: Run monitor
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID }}
+        run: |
+          python << 'PYEOF'
+          import os, json, re, time
+          from datetime import datetime, timezone
+          import requests
+          from bs4 import BeautifulSoup
+
+          BOT = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+          CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+          THREAD = os.environ.get("TELEGRAM_THREAD_ID", "").strip()
+          STATE_FILE = "whale_state.json"
+          MIN_NOTIONAL = 1000000
+
+          KNOWN_COINS = {
+              "BTC","ETH","HYPE","SOL","XRP","ADA","NEAR","WLD","FARTCOIN",
+              "PUMP","AVAX","XPL","LIT","ZEC","PAXG","DOGE","SUI","ARB",
+              "OP","LINK","UNI","AAVE","MKR","PEPE","SHIB","FET","RENDER",
+              "TAO","ONDO","PENDLE","JUP","PYTH","WIF","BONK","ORDI","SEI",
+              "INJ","TIA",
+          }
+
+          def log(m):
+              print("[" + datetime.now(timezone.utc).strftime("%H:%M:%S") + "] " + str(m), flush=True)
+
+          def load_state():
+              try:
+                  with open(STATE_FILE) as f:
+                      return json.load(f)
+              except:
+                  return {}
+
+          def save_state(d):
+              try:
+                  with open(STATE_FILE, "w") as f:
+                      json.dump(d, f, indent=2)
+              except:
+                  pass
+
+          def parse_number(s):
+              s = s.replace(",","").replace("$","").strip()
+              if not s: return 0
+              m = 1
+              if s.endswith("B"): m=1e9; s=s[:-1]
+              elif s.endswith("M"): m=1e6; s=s[:-1]
+              elif s.endswith("K"): m=1e3; s=s[:-1]
+              try: return float(s)*m
+              except: return 0
+
+          def fetch():
+              for _ in range(3):
+                  try:
+                      r = requests.get("https://bizyugoscan.com/",
+                          headers={"User-Agent":"Mozilla/5.0"}, timeout=30)
+                      if r.status_code == 200:
+                          return parse(r.text)
+                  except: pass
+                  time.sleep(5)
+              return None
+
+          def parse(html):
+              soup = BeautifulSoup(html, "html.parser")
+              links = soup.find_all("a", href=re.compile(r"hypurrscan\.io"))
+              whales = {}
+              for link in links:
+                  text = link.get_text(separator=" | ", strip=True)
+                  tokens = [t.strip() for t in text.split(" | ") if t.strip()]
+                  wn = None
+                  si = None
+                  for i,t in enumerate(tokens):
+                      m = re.match(r"Whale #(\d+)", t)
+                      if m: wn=m.group(1); si=i; break
+                  if not wn or si is None: continue
+                  wk = "whale_"+wn
+                  if wk in whales: continue
+                  addr = ""
+                  for i in range(si+1, len(tokens)):
+                      if tokens[i].startswith("0x"): addr=tokens[i]; break
+                  av = "0"
+                  for i in range(si+1, len(tokens)):
+                      if tokens[i].startswith("$") and i+1<len(tokens) and tokens[i+1]=="account value":
+                          av=tokens[i]; break
+                  pos = {}
+                  i = si+1
+                  while i < len(tokens):
+                      tk = tokens[i].upper()
+                      if i+1<len(tokens) and tokens[i+1] in ("positions","position"): break
+                      if tk in KNOWN_COINS:
+                          if i+1<len(tokens) and tokens[i+1].lower() in ("long","short"):
+                              d = tokens[i+1].lower()
+                              if i+2<len(tokens) and tokens[i+2].startswith("$"):
+                                  sz = parse_number(tokens[i+2])
+                                  if sz>0: pos[tk]={"direction":d,"size":sz,"size_str":tokens[i+2]}
+                                  i+=3
+                                  if i<len(tokens) and (tokens[i].startswith("+$") or tokens[i].startswith("-$")): i+=1
+                                  continue
+                      i+=1
+                  notional="0"
+                  for t in tokens:
+                      if t.endswith("notional"):
+                          idx=tokens.index(t)
+                          if idx>0 and tokens[idx-1].startswith("$"): notional=tokens[idx-1]; break
+                  whales[wk]={"num":int(wn),"addr":addr,"av":av,"notional":notional,"pos":pos,"pc":len(pos)}
+              return whales
+
+          def detect(old, new):
+              alerts = []
+              for wid, nd in new.items():
+                  od = old.get(wid, {})
+                  op = od.get("pos", {})
+                  np = nd["pos"]
+                  num = nd["num"]
+                  addr = nd["addr"]
+                  if not np: continue
+                  if not op and np:
+                      for c,p in np.items():
+                          if p["size"]>=MIN_NOTIONAL:
+                              alerts.append({"t":"NEW","n":num,"a":addr,"av":nd["av"],"not":nd["notional"],"c":c,"d":p["d"],"sz":p["size_str"]})
+                  for c,p in np.items():
+                      if c not in op and p["size"]>=MIN_NOTIONAL:
+                          alerts.append({"t":"POS","n":num,"a":addr,"av":nd["av"],"not":nd["notional"],"c":c,"d":p["d"],"sz":p["size_str"]})
+                  for c,p in np.items():
+                      if c in op:
+                          os2=op[c]["size"]
+                          ns2=p["size"]
+                          if os2>0 and (ns2/os2>=1.5 or ns2-os2>=5000000):
+                              alerts.append({"t":"INC","n":num,"a":addr,"av":nd["av"],"not":nd["notional"],"c":c,"d":p["d"],"old":f"${os2/1e6:.1f}M","new":p["size_str"],"pct":int((ns2/os2-1)*100)})
+              return alerts
+
+          def fmt(a):
+              at=a["t"]; n=a["n"]; addr=a["a"]; c=a["c"]; d=a["d"].upper()
+              if at=="NEW":
+                  return f"\U0001F40B <b>WHALE BARU MASUK</b>\n\nWhale #{n} ({addr})\n\U0001F4CD {c} {d} {a['sz']}\n\U0001F4B0 Account: {a['av']}\n\U0001F4CA Notional: {a['not']}"
+              elif at=="POS":
+                  return f"\U0001F40B <b>WHALE BUKA POSISI BARU</b>\n\nWhale #{n} ({addr})\n\U0001F4CD {c} {d} {a['sz']}\n\U0001F4B0 Account: {a['av']}\n\U0001F4CA Notional: {a['not']}"
+              elif at=="INC":
+                  return f"\U0001F40B <b>WHALE NAIKIN POSISI</b>\n\nWhale #{n} ({addr})\n\U0001F4CD {c} {d}\n\U0001F4C8 {a['old']} \u2192 {a['new']} (+{a['pct']}%)\n\U0001F4B0 Account: {a['av']}\n\U0001F4CA Notional: {a['not']}"
+              return None
+
+          def send(text):
+              try:
+                  p={"chat_id":CHAT,"text":text,"parse_mode":"HTML","disable_web_page_preview":True}
+                  if THREAD: p["message_thread_id"]=int(THREAD)
+                  r=requests.post(f"https://api.telegram.org/bot{BOT}/sendMessage",json=p,timeout=30)
+                  return r.status_code==200
+              except: return False
+
+          def main():
+              log("=== WHALE ALERT ===")
+              if not BOT or not CHAT:
+                  log("ERROR: missing env"); return
+              old=load_state()
+              first=not os.path.exists(STATE_FILE)
+              new=fetch()
+              if not new:
+                  log("Gagal fetch"); return
+              log(f"Whales: {len(new)}")
+              save_state(new)
+              if first:
+                  active=len([w for w in new.values() if w["pos"]])
+                  total=sum(sum(p["size"] for p in w["pos"].values()) for w in new.values())
+                  send(f"\U0001F40B <b>Whale Alert aktif!</b>\n\nTracking {len(new)} whale\n{active} whale aktif\nTotal notional: ${total/1e6:.1f}M\n\nCek tiap 5 menit.")
+                  log("First run, snapshot saved"); return
+              alerts=detect(old,new)
+              log(f"Alerts: {len(alerts)}")
+              s=0
+              for a in alerts:
+                  m=fmt(a)
+                  if m and send(m): s+=1; log(f"Sent: {a['t']} #{a['n']} {a['c']}")
+                  time.sleep(1)
+              log(f"Done. {s} sent.")
+          main()
+          PYEOF
